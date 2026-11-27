@@ -33,13 +33,15 @@ def main():
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--test-size", type=float, default=0.2)
+    ap.add_argument("--fold", type=int, default=None,
+                    help="5-fold CV fold index (0-4). Default: single random split.")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this environment; cannot run scANVI GPU benchmark.")
 
     os.makedirs(args.out_dir, exist_ok=True)
-    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size)
+    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size, fold=args.fold)
 
     scvi.settings.seed = args.seed
     np.random.seed(args.seed)
@@ -69,14 +71,14 @@ def main():
         n_layers=2,
     )
     vae = scvi.model.SCVI(combined, **arches_params)
-    vae.train(max_epochs=args.epochs, **GPU_TRAIN_KWARGS)
+    vae.train(max_epochs=args.epochs, early_stopping=False, **GPU_TRAIN_KWARGS)
     scanvae = scvi.model.SCANVI.from_scvi_model(
         vae,
         unlabeled_category="Unknown",
         labels_key="label",
         adata=combined,
     )
-    scanvae.train(max_epochs=args.epochs, **GPU_TRAIN_KWARGS)
+    scanvae.train(max_epochs=args.epochs, early_stopping=False, **GPU_TRAIN_KWARGS)
     t1 = time.perf_counter()
     train_peak = train_sampler.stop()
     gpu_train_peak = train_sampler.gpu_peak_bytes
@@ -89,6 +91,7 @@ def main():
     scanvae_query = scvi.model.SCANVI.load_query_data(test_adata, scanvae)
     scanvae_query.train(
         max_epochs=args.epochs,
+        early_stopping=False,
         plan_kwargs={"weight_decay": 0.0},
         check_val_every_n_epoch=10,
         **GPU_TRAIN_KWARGS,
@@ -101,6 +104,7 @@ def main():
     result = {
         "method": "scANVI",
         "subset": args.subset,
+        "fold": args.fold,
         "n_train": int(train.n_obs),
         "n_test": int(test.n_obs),
         "n_genes": int(combined.n_vars),

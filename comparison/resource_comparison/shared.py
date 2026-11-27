@@ -313,7 +313,9 @@ def write_json(result, out_dir=RESULTS_DIR):
         result["hardware"] = get_hardware_info()
     subset = result["subset"]
     method = result["method"].replace(" ", "_").replace("(", "").replace(")", "")
-    path = os.path.join(out_dir, f"{subset}_{method}.json")
+    fold = result.get("fold")
+    fold_tag = f"_fold{fold}" if fold is not None else ""
+    path = os.path.join(out_dir, f"{subset}_{method}{fold_tag}.json")
     with open(path, "w") as f:
         json.dump(result, f, indent=2)
     return path

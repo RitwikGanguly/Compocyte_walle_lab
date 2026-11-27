@@ -9,6 +9,7 @@ via `accelerator="gpu"` / `devices=1`.  The scHPL hierarchical classifier
 itself is CPU-based; GPU memory therefore mainly reflects the SCVI steps.
 """
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -62,6 +63,58 @@ ROOT_NODE = "Blood"
 GPU_TRAIN_KWARGS = {"accelerator": "gpu", "devices": 1}
 
 
+def _run_train_tree(X, y, tree, dynamic):
+    """Thin wrapper so train_tree can run in a watchdog thread."""
+    return scHPL.train.train_tree(
+        X,
+        y,
+        tree,
+        classifier="knn",
+        dimred=False,
+        useRE=True,
+        FN=0.5,
+        n_neighbors=50,
+        dynamic_neighbors=dynamic,
+    )
+
+
+def _train_tree_with_fallback(X, y, tree, timeout_s, force_static=False):
+    """Run dynamic kNN with a wall-clock timeout, falling back to static kNN.
+
+    The zhang_250k fold2 run hung >116h inside dynamic-neighbor search (CPU,
+    0% GPU) while folds 0-1 finished in ~30min, so dynamic expansion can hit
+    a pathological partition.  The timed-out dynamic attempt cannot be killed
+    (sklearn holds the GIL in pairwise distances), so it is left as a daemon
+    thread while the benchmark proceeds with the static result; the JSON
+    records which path was taken.
+    """
+    if force_static:
+        t0 = time.perf_counter()
+        out = _run_train_tree(X, y, tree, False)
+        return out, "static_forced", time.perf_counter() - t0
+    if not timeout_s or timeout_s <= 0:
+        t0 = time.perf_counter()
+        out = _run_train_tree(X, y, tree, True)
+        return out, "dynamic_no_timeout", time.perf_counter() - t0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_run_train_tree, X, y, tree, True)
+        try:
+            t0 = time.perf_counter()
+            out = fut.result(timeout=timeout_s)
+            return out, "dynamic", time.perf_counter() - t0
+        except concurrent.futures.TimeoutError:
+            print(
+                f"WARNING: train_tree dynamic_neighbors timed out after "
+                f"{timeout_s}s; falling back to static kNN. The timed-out "
+                f"dynamic thread is left running as a daemon and its CPU "
+                f"burn is included in the process RSS peak.",
+                file=sys.stderr, flush=True,
+            )
+            t1 = time.perf_counter()
+            out = _run_train_tree(X, y, tree, False)
+            return out, "static_fallback_dynamic_timeout", time.perf_counter() - t1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--subset", required=True)
@@ -69,13 +122,22 @@ def main():
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--test-size", type=float, default=0.2)
+    ap.add_argument("--fold", type=int, default=None,
+                    help="5-fold CV fold index (0-4). Default: single random split.")
+    ap.add_argument("--tree-timeout", type=int, default=5400,
+                    help="Wall-clock seconds allowed for scHPL train_tree with "
+                         "dynamic_neighbors=True before falling back to static "
+                         "kNN (default 5400). 0 disables the timeout.")
+    ap.add_argument("--static-tree", action="store_true",
+                    help="Skip dynamic_neighbors entirely and use static kNN. "
+                         "Useful for diagnosing hangs.")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this environment; cannot run treeArches GPU benchmark.")
 
     os.makedirs(args.out_dir, exist_ok=True)
-    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size)
+    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size, fold=args.fold)
 
     hierarchy_path = os.path.join(
         os.path.dirname(HERE), "data", "suco_pbmc_extracted", "hierarchy.pkl"
@@ -136,11 +198,21 @@ def main():
         use_batch_norm="none",
     )
 
-    # Training phase
+    # Training phase (split timers: GPU SCVI vs CPU scHPL tree).
+    print(
+        f"treeArches setup: combined_n_obs={combined.n_obs} "
+        f"train_n_obs={train_adata.n_obs} test_n_obs={test_adata.n_obs} "
+        f"keep_nodes={len(keep_nodes)} n_levels={dict_depth(hierarchy)} "
+        f"fold={args.fold}",
+        flush=True,
+    )
     train_sampler = PeakMemorySampler(gpu=True)
     train_sampler.start()
     t0 = time.perf_counter()
-    vae.train(max_epochs=args.epochs, **GPU_TRAIN_KWARGS)
+    vae.train(max_epochs=args.epochs, early_stopping=False, **GPU_TRAIN_KWARGS)
+    t_scvi = time.perf_counter()
+    print(f"treeArches SCVI done in {t_scvi - t0:.1f}s; building latent + tree ...",
+          flush=True)
     reference_latent = sc.AnnData(vae.get_latent_representation())
     obs_names = [f"Level_{i}" for i in range(dict_depth(hierarchy))]
     for obs_name in obs_names:
@@ -163,27 +235,28 @@ def main():
             add_schpl_children(child_name, node_map[child_name])
 
     add_schpl_children(ROOT_NODE, pbmc_tree[0])
-    pbmc_tree_t = scHPL.train.train_tree(
+    print(f"treeArches train_tree start (timeout={args.tree_timeout}s, "
+          f"static_forced={args.static_tree}) ...", flush=True)
+    pbmc_tree_t, tree_mode, tree_train_s = _train_tree_with_fallback(
         reference_latent.X,
         np.array(reference_latent.obs["last_label"].values),
         pbmc_tree,
-        classifier="knn",
-        dimred=False,
-        useRE=True,
-        FN=0.5,
-        n_neighbors=50,
-        dynamic_neighbors=True,
+        timeout_s=args.tree_timeout,
+        force_static=args.static_tree,
     )
+    print(f"treeArches train_tree done: mode={tree_mode} "
+          f"tree_s={tree_train_s:.1f}s", flush=True)
     t1 = time.perf_counter()
     train_peak = train_sampler.stop()
     gpu_train_peak = train_sampler.gpu_peak_bytes
+    scvi_train_s = t_scvi - t0
 
     # Inference phase
     inf_sampler = PeakMemorySampler(gpu=True)
     inf_sampler.start()
     t2 = time.perf_counter()
     model = SCVI.load_query_data(test_adata, vae, freeze_dropout=True)
-    model.train(max_epochs=args.epochs, **GPU_TRAIN_KWARGS)
+    model.train(max_epochs=args.epochs, early_stopping=False, **GPU_TRAIN_KWARGS)
     query_latent = sc.AnnData(model.get_latent_representation())
     query_pred = scHPL.predict_labels(query_latent.X, tree=pbmc_tree_t)
     t3 = time.perf_counter()
@@ -193,10 +266,18 @@ def main():
     result = {
         "method": "treeArches",
         "subset": args.subset,
+        "fold": args.fold,
         "n_train": int(train_adata.n_obs),
         "n_test": int(test_adata.n_obs),
         "n_genes": int(combined.n_vars),
+        "combined_n_obs": int(combined.n_obs),
+        "keep_nodes": int(len(keep_nodes)),
+        "n_levels": int(dict_depth(hierarchy)),
         "epochs": args.epochs,
+        "tree_mode": tree_mode,
+        "tree_timeout_s": int(args.tree_timeout),
+        "scvi_train_s": float(scvi_train_s),
+        "tree_train_s": float(tree_train_s),
         "device_used": "cuda",
         "train_s": t1 - t0,
         "inference_s": t3 - t2,

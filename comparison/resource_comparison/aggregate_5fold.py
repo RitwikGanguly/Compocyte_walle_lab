@@ -20,9 +20,29 @@ MB = 1024 ** 2
 AGGREGATED_METRICS = [
     "train_s",
     "inference_s",
+    "solver_fit_s",
+    "prep_s",
+    "scvi_train_s",
+    "tree_train_s",
     "rss_train_peak_bytes",
     "rss_inference_peak_bytes",
     "rss_total_peak_bytes",
+]
+
+# Scalar metadata carried through from the first fold (no averaging).
+CARRIED_METADATA = [
+    "n_genes",
+    "epochs",
+    "max_iter",
+    "iteration_type",
+    "min_data_passes",
+    "solver_hit_max_iter",
+    "n_classes",
+    "use_early_stopping",
+    "reload_best",
+    "tree_mode",
+    "keep_nodes",
+    "combined_n_obs",
 ]
 
 
@@ -34,10 +54,31 @@ def load_results(folds_dir, n_folds):
         if not os.path.isdir(fold_dir):
             continue
         for path in glob.glob(os.path.join(fold_dir, "*.json")):
+            # Ignore aggregate files that may already live in the folds dir.
+            if path.endswith("_mean.json") or path.endswith("_sd.json"):
+                continue
             with open(path) as f:
                 d = json.load(f)
+            # Ensure the record carries its fold index; files written by
+            # shared.write_json already contain it.
+            d.setdefault("fold", k)
             records.append(d)
     return records
+
+
+def _to_float(v):
+    """Coerce a metric value to float; non-finite entries become NaN.
+
+    R-produced JSONs (CHETAH / transferData) can contain 'NA' or '-Inf'
+    strings when peak-memory sampling failed for a fold.  Treat those as
+    missing values instead of crashing, so mean/sd are computed over the
+    folds that did report the metric.
+    """
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return np.nan
+    return f if np.isfinite(f) else np.nan
 
 
 def group_records(records):
@@ -60,22 +101,31 @@ def aggregate_group(items):
     result = {
         "method": first["method"],
         "subset": first["subset"],
-        "n_genes": first.get("n_genes"),
-        "epochs": first.get("epochs"),
         "k_folds": n,
     }
+    for key in CARRIED_METADATA:
+        if key in first:
+            result[key] = first[key]
 
     # Sample-size metrics
     for key in ("n_train", "n_test"):
-        vals = np.array([x[key] for x in items], dtype=float)
-        result[f"{key}_mean"] = float(np.mean(vals))
-        result[f"{key}_sd"] = float(np.std(vals, ddof=1)) if n > 1 else 0.0
+        vals = np.array([_to_float(x.get(key)) for x in items], dtype=float)
+        valid = vals[np.isfinite(vals)]
+        result[f"{key}_mean"] = float(np.mean(valid)) if valid.size else float("nan")
+        result[f"{key}_sd"] = (
+            float(np.std(valid, ddof=1)) if valid.size > 1 else 0.0
+        )
+        result[f"{key}_n"] = int(valid.size)
 
     # Timing / memory metrics
     for key in AGGREGATED_METRICS:
-        vals = np.array([x[key] for x in items], dtype=float)
-        result[f"{key}_mean"] = float(np.mean(vals))
-        result[f"{key}_sd"] = float(np.std(vals, ddof=1)) if n > 1 else 0.0
+        vals = np.array([_to_float(x.get(key)) for x in items], dtype=float)
+        valid = vals[np.isfinite(vals)]
+        result[f"{key}_mean"] = float(np.mean(valid)) if valid.size else float("nan")
+        result[f"{key}_sd"] = (
+            float(np.std(valid, ddof=1)) if valid.size > 1 else 0.0
+        )
+        result[f"{key}_n"] = int(valid.size)
 
     # Convenience MB columns for memory figures
     for phase in ("train", "inference", "total"):

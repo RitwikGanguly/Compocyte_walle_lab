@@ -32,13 +32,15 @@ def main():
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--test-size", type=float, default=0.2)
+    ap.add_argument("--fold", type=int, default=None,
+                    help="5-fold CV fold index (0-4). Default: single random split.")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this environment; cannot run scPoli GPU benchmark.")
 
     os.makedirs(args.out_dir, exist_ok=True)
-    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size)
+    train, test = load_subset(args.subset, seed=args.seed, test_size=args.test_size, fold=args.fold)
 
     train.obs["last_label"] = train.obs["annotation"].astype(str)
     train.obs["batch"] = train.obs["dataset"].astype(str)
@@ -57,15 +59,11 @@ def main():
 
     condition_key = "batch"
     cell_type_key = ["last_label"]
-    early_stopping_kwargs = {
-        "early_stopping_metric": "val_prototype_loss",
-        "mode": "min",
-        "threshold": 0,
-        "patience": 20,
-        "reduce_lr": True,
-        "lr_patience": 13,
-        "lr_factor": 0.1,
-    }
+    # Fair-comparison setting: run the full epoch budget without early
+    # stopping or LR scheduling.  use_early_stopping=False disables both the
+    # patience-20 stop and the lr_patience-13 decay in scPoliTrainer
+    # (see on_epoch_begin/check_early_stop); reload_best=False keeps the
+    # final-epoch weights instead of the best-validation snapshot.
 
     # Indices of the labeled (train) cells within the combined object
     train_idx = np.where(combined.obs["split"] == "train")[0].tolist()
@@ -86,7 +84,8 @@ def main():
     # 0-indexed.  Using the default (floor(0.9 * n_epochs)) is safe.
     scpoli_model.train(
         n_epochs=args.epochs,
-        early_stopping_kwargs=early_stopping_kwargs,
+        use_early_stopping=False,
+        reload_best=False,
         eta=5,
     )
     # Sanity check that the model actually landed on the GPU
@@ -106,13 +105,13 @@ def main():
         reference_model=scpoli_model,
         labeled_indices=train_idx,
     )
-    # Query adaptation (label-transfer/refinement) should be much lighter than
-    # reference training.  Use a reduced epoch budget, lower eta, and the same
-    # early-stopping criteria so "inference" does not degenerate into a second
-    # full training run.
+    # Query adaptation uses the same full epoch budget without early stopping
+    # so the reference-vs-query cost is comparable to scANVI/treeArches
+    # (which retrain the query for args.epochs as well).
     query_adapt_kwargs = {
-        "n_epochs": 50,
-        "early_stopping_kwargs": early_stopping_kwargs,
+        "n_epochs": args.epochs,
+        "use_early_stopping": False,
+        "reload_best": False,
         "eta": 3,
     }
     scpoli_query.train(**query_adapt_kwargs)
@@ -124,10 +123,13 @@ def main():
     result = {
         "method": "scPoli",
         "subset": args.subset,
+        "fold": args.fold,
         "n_train": int(train.n_obs),
         "n_test": int(test.n_obs),
         "n_genes": int(combined.n_vars),
         "epochs": args.epochs,
+        "use_early_stopping": False,
+        "reload_best": False,
         "device_used": "cuda",
         "train_s": t1 - t0,
         "inference_s": t3 - t2,
